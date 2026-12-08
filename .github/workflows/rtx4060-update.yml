@@ -1,0 +1,281 @@
+name: rtx4060 update
+
+on:
+  push:
+    paths:
+      - '.github/workflows/rtx4060-update.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rtx4060-update-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    name: Build bin\larp.exe and bin\shader-replace
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out larpcity/larp base and apply RTX 4060 fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          git init
+          git remote add upstream https://github.com/larpcity/larp.git
+          git fetch --depth=1 upstream a832093c05da0d8dd28c70ad0251b0569ab690c3
+          git checkout -q FETCH_HEAD
+          git config user.name "rtx4060-build"
+          git config user.email "rtx4060-build@users.noreply.github.com"
+
+          # Fetch and apply verified upstream PRs: #3813 (NVIDIA RT hang), #3895 (8 GB map load), #2811 (NVIDIA black objects)
+          git fetch --no-tags upstream pull/3813/head:pr3813 pull/3895/head:pr3895 pull/2811/head:pr2811
+          git cherry-pick --no-commit 18f0075 8c7ab4e 61615b1 26cd37f
+
+          # Apply PR #995 delta: compile rt_count atomics only with LARP_RT_COUNTS and rebuild when defines change
+          git apply --ignore-whitespace <<'PATCH'
+          diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+          index 037e90d..9890be9 100644
+          --- a/apps/larp/build.rs
+          +++ b/apps/larp/build.rs
+          @@ -112,6 +112,7 @@ fn compile(
+               profile: &str,
+               heap_size: Option<u32>,
+               opt_flag: &str,
+          +    defines: &[&str],
+           ) -> Result<(), String> {
+               let part = to.with_extension("dxil.part");
+               let mut command = Command::new(dxc);
+          @@ -121,6 +122,9 @@ fn compile(
+                   // 1.9, and the DXIL it emits is what every existing replacement uses.
+                   command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+               }
+          +    for def in defines {
+          +        command.arg(def);
+          +    }
+               let run = command
+                   .arg(from)
+                   .arg("-Fo")
+          @@ -151,10 +155,22 @@ fn replacements() {
+               let shaders = repo.join("shaders");
+               let sources = shaders.join("replace");
+               let out = repo.join("target").join("shader-replace");
+          +    let stamp = out.with_extension("defines");
+          +    let mut defines: Vec<&str> = Vec::new();
+          +    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
+          +        defines.push("-DLARP_RT_COUNTS");
+          +    }
+          +    let defines_stamp = defines.join("\n");
+          +    let same_defines = std::fs::read_to_string(&stamp).is_ok_and(|s| s == defines_stamp);
+          +    if !same_defines {
+          +        let _ = std::fs::remove_file(&stamp);
+          +    }
+               println!("cargo:rerun-if-changed={}", shaders.display());
+               println!("cargo:rerun-if-changed={}", out.display());
+          +    println!("cargo:rerun-if-changed={}", stamp.display());
+               println!("cargo:rerun-if-env-changed=DXC");
+               println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+          +    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
+               let mut files = source_files(&sources).unwrap_or_else(|e| {
+                   panic!(
+                       "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
+          @@ -205,7 +221,7 @@ fn replacements() {
+                   for (dir, heap_size, opt_flag) in variants {
+                       std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                       let to = dir.join(format!("{name}.dxil"));
+          -            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+          +            if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                           continue;
+                       }
+                       jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+          @@ -227,7 +243,7 @@ fn replacements() {
+                                   let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                                       break;
+                                   };
+          -                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+          +                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, &defines) {
+                                       compile_failed.lock().unwrap().push((index, e));
+                                   }
+                               }
+          @@ -239,4 +255,8 @@ fn replacements() {
+                   failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+               }
+               assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+          +    if !same_defines {
+          +        std::fs::write(&stamp, &defines_stamp)
+          +            .unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+          +    }
+           }
+          diff --git a/shaders/replace/08e50a381bf0a55d.compute.hlsl b/shaders/replace/08e50a381bf0a55d.compute.hlsl
+          --- a/shaders/replace/08e50a381bf0a55d.compute.hlsl
+          +++ b/shaders/replace/08e50a381bf0a55d.compute.hlsl
+          @@ -134,12 +134,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           cbuffer _63_65 : register(b0, space0)
+           {
+          diff --git a/shaders/replace/0fa0a1fcb90a8d21.compute.hlsl b/shaders/replace/0fa0a1fcb90a8d21.compute.hlsl
+          --- a/shaders/replace/0fa0a1fcb90a8d21.compute.hlsl
+          +++ b/shaders/replace/0fa0a1fcb90a8d21.compute.hlsl
+          @@ -132,12 +132,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           cbuffer _63_65 : register(b0, space0)
+           {
+          diff --git a/shaders/replace/381ef16494cc782d.compute.hlsl b/shaders/replace/381ef16494cc782d.compute.hlsl
+          --- a/shaders/replace/381ef16494cc782d.compute.hlsl
+          +++ b/shaders/replace/381ef16494cc782d.compute.hlsl
+          @@ -176,12 +176,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           cbuffer _63_65 : register(b0, space0)
+           {
+          diff --git a/shaders/replace/41d9434155880e8a.compute.hlsl b/shaders/replace/41d9434155880e8a.compute.hlsl
+          --- a/shaders/replace/41d9434155880e8a.compute.hlsl
+          +++ b/shaders/replace/41d9434155880e8a.compute.hlsl
+          @@ -197,12 +197,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           cbuffer _63_65 : register(b0, space0)
+           {
+          diff --git a/shaders/replace/6d7fe7745ab9c6d8.compute.hlsl b/shaders/replace/6d7fe7745ab9c6d8.compute.hlsl
+          --- a/shaders/replace/6d7fe7745ab9c6d8.compute.hlsl
+          +++ b/shaders/replace/6d7fe7745ab9c6d8.compute.hlsl
+          @@ -174,12 +174,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           
+           Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+          diff --git a/shaders/replace/8e5d070d8d4793ea.compute.hlsl b/shaders/replace/8e5d070d8d4793ea.compute.hlsl
+          --- a/shaders/replace/8e5d070d8d4793ea.compute.hlsl
+          +++ b/shaders/replace/8e5d070d8d4793ea.compute.hlsl
+          @@ -182,12 +182,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
+           // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+           void rt_count(uint i, bool lanes)
+           {
+          +#ifdef LARP_RT_COUNTS
+               uint n = WaveActiveCountBits(lanes);
+               if (WaveIsFirstLane() && n != 0u)
+               {
+                   uint was;
+                   rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+               }
+          +#endif
+           }
+           cbuffer _63_65 : register(b0, space0)
+           {
+          PATCH
+
+      - name: Save the fixed source code to the rtx4060-code branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git add -A
+          git rm -r -q --cached .github
+          tree=$(git write-tree)
+          commit=$(git commit-tree "$tree" -m "larpcity/larp a832093 + RTX 4060 fixes: PRs #3813, #995, #3895, #2811")
+          if [ -z "${SKIP_PUSH:-}" ]; then
+            git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$commit:refs/heads/rtx4060-code"
+          fi
+          git reset -q
+          echo "saved code commit $commit"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary and replacement shaders
+        run: cargo build --release -p larp
+
+      - name: Pack the update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $defines = ''
+          if (Test-Path target/shader-replace.defines) { $defines = (Get-Content target/shader-replace.defines -Raw) }
+          if ($defines -and $defines.Trim()) { throw "replacement shaders were built with '$defines', not as a release" }
+          $want = @(Get-ChildItem shaders/replace -File | Where-Object Extension -eq '.hlsl').Count
+          $have = @(Get-ChildItem target/shader-replace -File | Where-Object Extension -eq '.dxil').Count
+          if ($have -ne $want) { throw "$have replacement programs built from $want sources" }
+          New-Item -ItemType Directory -Force -Path pack/bin | Out-Null
+          Copy-Item target/release/larp.exe pack/bin/
+          Copy-Item target/shader-replace pack/bin/shader-replace -Recurse
+          $hash = (Get-FileHash pack/bin/larp.exe -Algorithm SHA256).Hash
+          @(
+            'larp RTX 4060 build: larpcity/larp a832093 + PRs #3813, #995, #3895, #2811'
+            "bin\larp.exe SHA-256 $hash"
+            ''
+            'Install: copy the bin folder of your Larp folder somewhere safe as a backup, then'
+            'copy this bin folder into your Larp folder and replace the files it asks about.'
+            'The first start rebuilds every shader (15 to 30 minutes, input is held until the'
+            'counter reaches 100%). Let it finish; later starts are normal.'
+          ) | Set-Content pack/RTX4060-UPDATE.txt -Encoding ascii
+          $files = Get-ChildItem pack -Recurse -File | Measure-Object -Property Length -Sum
+          "packed $($files.Count) files, $([math]::Round($files.Sum / 1MB)) MB, larp.exe $hash"
+
+      - name: Upload the update
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-rtx4060-update
+          path: pack/
+          if-no-files-found: error
+          retention-days: 90
